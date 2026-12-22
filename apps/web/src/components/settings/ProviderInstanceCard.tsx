@@ -386,6 +386,7 @@ function ProviderEnvironmentFieldRow(props: {
         <div className="flex w-full min-w-0 items-center gap-2 @min-[32rem]/settings-row:w-56">
           {props.field.sensitive === false ? (
             <DraftInput
+              dir="ltr"
               id={inputId}
               size="sm"
               className="min-w-0 flex-1"
@@ -793,6 +794,7 @@ interface ProviderInstanceCardProps {
   readonly isUpdating?: boolean | undefined;
   readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
   readonly environmentId?: EnvironmentId | undefined;
+  readonly leadingControl?: ReactNode;
   readonly secretSources?: ReadonlyArray<SecretSource>;
   readonly projectOverride?: ProjectOverrideControl | undefined;
   readonly acpProjects?:
@@ -864,6 +866,7 @@ export function ProviderInstanceCard({
   isUpdating = false,
   onAcceptUrlAuth,
   environmentId,
+  leadingControl,
   acpProjects = EMPTY_ACP_PROJECTS,
   secretSources = NO_SECRET_SOURCES,
   projectOverride,
@@ -1237,6 +1240,9 @@ export function ProviderInstanceCard({
             : "hover:bg-muted/25",
         )}
       >
+        {leadingControl ? (
+          <span className="relative z-10 -ms-1.5 flex shrink-0 items-center">{leadingControl}</span>
+        ) : null}
         <div
           className={cn(
             "pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity",
@@ -1411,7 +1417,6 @@ export function ProviderInstanceCard({
       definition={driverOption}
       value={instance.config}
       idPrefix={`provider-instance-${instanceId}`}
-      variant="settings"
       onChange={updateConfig}
       managed={instanceLocks && { keys: instanceLocks.configKeys, reason: instanceLocks.reason }}
       environmentId={environmentId}
@@ -1459,7 +1464,6 @@ export function ProviderInstanceCard({
               <DraftInput
                 id={`provider-instance-${instanceId}-display-name`}
                 aria-label={gt`Display name`}
-                dir="auto"
                 size="sm"
                 className="min-w-0 flex-1 @min-[32rem]/settings-row:w-56"
                 value={instance.displayName ?? ""}

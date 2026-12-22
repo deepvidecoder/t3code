@@ -13,11 +13,14 @@ import {
   type ServerProviderState,
 } from "@t3tools/contracts";
 import {
+  isProviderSnapshotHealthy,
+  isProviderSnapshotPickerReady,
   normalizeProviderAccentColor,
   resolveProviderInstanceDisplayName,
   resolveProviderInstanceInitials,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
+import { sortByProviderOrder } from "@t3tools/shared/serverSettings";
 
 export { normalizeProviderAccentColor, resolveProviderInstanceInitials, shouldShowInstanceBadge };
 
@@ -49,36 +52,21 @@ export function hasInstanceBadge(entries: ReadonlyArray<ProviderInstanceEntry>):
   return entries.some((entry) => shouldShowInstanceBadge(entry, entries));
 }
 
-/**
- * Disabled instances may retain ready status until reconciliation. A warning still offers
- * the models of sub-providers that report no problem of their own.
- */
+const readinessSnapshot = ({ installed, models, snapshot, status }: ProviderInstanceEntry) => ({
+  ...snapshot,
+  installed,
+  models,
+  status,
+});
+
+/** Disabled instances may retain ready status until reconciliation. */
 function isProviderInstanceHealthy(entry: ProviderInstanceEntry): boolean {
-  if (!entry.enabled || !entry.isAvailable) return false;
-  if (entry.status === "ready") return true;
-  if (entry.status !== "warning") return false;
-  const usable = new Set(
-    entry.snapshot.subProviders?.flatMap((subProvider) =>
-      subProvider.unavailableReason === undefined ? [subProvider.name] : [],
-    ),
-  );
-  return entry.models.some(
-    (model) => model.subProvider !== undefined && usable.has(model.subProvider),
-  );
+  return entry.enabled && entry.isAvailable && isProviderSnapshotHealthy(readinessSnapshot(entry));
 }
 
-/** Also true after a check that only failed or ran late: an earlier check's models stay offered. */
 export function isProviderInstancePickerReady(entry: ProviderInstanceEntry): boolean {
-  if (isProviderInstanceHealthy(entry)) return true;
-  const { subProviders, auth, modelsRetained } = entry.snapshot;
-  if (!entry.enabled || !entry.isAvailable || subProviders !== undefined) return false;
-  if (modelsRetained === true) return true;
-  // The sign-in was confirmed, so the warning is about something else, such as a late catalog.
   return (
-    entry.status === "warning" &&
-    entry.installed &&
-    auth.status === "authenticated" &&
-    entry.models.length > 0
+    entry.enabled && entry.isAvailable && isProviderSnapshotPickerReady(readinessSnapshot(entry))
   );
 }
 
@@ -187,21 +175,23 @@ function applyProviderInstanceBranding(
   };
 }
 
-/** Picker order: each driver's default instance first, then its custom instances. */
 export function providerInstanceEntriesFor(
   providers: ReadonlyArray<ServerProvider>,
-  settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
+  settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides"> &
+    Partial<Pick<ServerSettings, "providerOrder">>,
   projectId: ProjectId | null,
 ): ReadonlyArray<ProviderInstanceEntry> {
   return pipe(
     deriveProviderInstanceEntries(providers),
     (entries) => applyProviderInstanceSettings(entries, settings, projectId),
-    sortProviderInstanceEntries,
+    (entries) => sortProviderInstanceEntries(entries, settings.providerOrder),
   );
 }
 
-function sortProviderInstanceEntries(
+/** Picker order: saved providerOrder first, then each driver's default instance and its customs. */
+export function sortProviderInstanceEntries(
   entries: ReadonlyArray<ProviderInstanceEntry>,
+  providerOrder: ReadonlyArray<string> = [],
 ): ReadonlyArray<ProviderInstanceEntry> {
   const byKind = new Map<ProviderDriverKind, ProviderInstanceEntry[]>();
   for (const entry of entries) {
@@ -218,7 +208,7 @@ function sortProviderInstanceEntries(
     const customs = bucket.filter((entry) => !entry.isDefault);
     sorted.push(...defaults, ...customs);
   }
-  return sorted;
+  return sortByProviderOrder(sorted, providerOrder, (entry) => entry.instanceId);
 }
 
 function getProviderInstanceEntry(

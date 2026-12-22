@@ -54,6 +54,23 @@ export function isModelSelectionProviderEnabled(
   return resolveTextGenerationSelectionEnabled(settings, null, selection.instanceId);
 }
 
+/** Stable order: listed ids first in saved order, unlisted items keep their incoming order. */
+export function sortByProviderOrder<T>(
+  items: ReadonlyArray<T>,
+  providerOrder: ReadonlyArray<string>,
+  getId: (item: T) => string,
+): Array<T> {
+  if (providerOrder.length === 0 || items.length < 2) return [...items];
+  const rank = new Map<string, number>();
+  for (const id of providerOrder) {
+    if (!rank.has(id)) rank.set(id, rank.size);
+  }
+  const unlisted = rank.size;
+  return [...items].sort(
+    (left, right) => (rank.get(getId(left)) ?? unlisted) - (rank.get(getId(right)) ?? unlisted),
+  );
+}
+
 const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "codex",
   "claudeAgent",
@@ -411,6 +428,11 @@ export function setProjectMcpServer(
   };
 }
 
+function setMembership(names: readonly string[], name: string, include: boolean) {
+  if (names.includes(name) === include) return names;
+  return include ? [...names, name] : names.filter((entry) => entry !== name);
+}
+
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -440,6 +462,7 @@ export function applyServerSettingsPatch(
     rememberCodexMcpToolApproval,
     revokeCodexMcpToolApprovals,
     setAgentMcpServerOff,
+    setMcpServerEager,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
@@ -548,16 +571,18 @@ export function applyServerSettingsPatch(
     };
   }
   const next = deepMerge(current, patchForMerge);
-  const disabled = next.disabledAgentMcpServers;
   const nextWithReplacementsBase = {
     ...next,
-    disabledAgentMcpServers:
-      !setAgentMcpServerOff ||
-      disabled.includes(setAgentMcpServerOff.name) === setAgentMcpServerOff.off
-        ? disabled
-        : setAgentMcpServerOff.off
-          ? [...disabled, setAgentMcpServerOff.name]
-          : disabled.filter((name) => name !== setAgentMcpServerOff.name),
+    disabledAgentMcpServers: setAgentMcpServerOff
+      ? setMembership(
+          next.disabledAgentMcpServers,
+          setAgentMcpServerOff.name,
+          setAgentMcpServerOff.off,
+        )
+      : next.disabledAgentMcpServers,
+    eagerMcpServers: setMcpServerEager
+      ? setMembership(next.eagerMcpServers, setMcpServerEager.name, setMcpServerEager.eager)
+      : next.eagerMcpServers,
     favorites,
     providerModelPreferences: nextModelPreferences,
     ...(worktreeCleanupPatch === undefined
@@ -597,6 +622,9 @@ export function applyServerSettingsPatch(
       : {}),
     ...(patch.providerInstances !== undefined
       ? { providerInstances: patch.providerInstances }
+      : {}),
+    ...(patch.providerOrder !== undefined
+      ? { providerOrder: [...new Set(patch.providerOrder)] }
       : {}),
     // A set layout replaces the old one whole, so `{}` restores the stock layout.
     ...(patch.defaultSidebarRowLayout !== undefined

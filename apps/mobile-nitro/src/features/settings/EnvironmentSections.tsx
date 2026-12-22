@@ -14,6 +14,12 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
+  heldProviderOrder,
+  moveProviderOrder,
+  type PendingProviderOrder,
+  settleProviderOrder,
+} from "@t3tools/client-runtime/provider-order";
+import {
   runAtomCommand,
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -24,9 +30,11 @@ import {
   AuthEnvironmentMaintainScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
+  AuthSettingsWriteScope,
   type EnvironmentId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { sortByProviderOrder } from "@t3tools/shared/serverSettings";
 import * as Option from "effect/Option";
 import { msg } from "gt-i18n";
 import { useRef, useState } from "react";
@@ -65,6 +73,19 @@ function failureText(
     : resolve(msg("The action could not be completed. Try again."));
 }
 
+function ReorderArrow(props: {
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly onPress: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <Pressable onPress={props.enabled ? props.onPress : () => undefined} layout={{ padding: 6 }}>
+      <Icon name={props.name} size={15} color={props.enabled ? theme.muted : theme.tertiary} />
+    </Pressable>
+  );
+}
+
 /** The saved routes in the order the client tries them, reorderable and removable. */
 export function RoutesSection(props: { readonly environmentId: EnvironmentId }) {
   const theme = useTheme();
@@ -80,6 +101,10 @@ export function RoutesSection(props: { readonly environmentId: EnvironmentId }) 
   if (entry === undefined) return null;
   const routes = connectionRoutes(entry);
   const ids = routes.map((route) => connectionRouteId(route.target));
+  const armedRoute = routes.find((route) => connectionRouteId(route.target) === armed);
+  if (armed !== null && (armedRoute === undefined || !canRemoveRoute(routes, armedRoute))) {
+    setArmed(null);
+  }
   const connected = presentation?.connection.phase === "connected";
   const activeId =
     connected && Option.isSome(prepared) ? connectionRouteId(prepared.value.target) : null;
@@ -117,12 +142,6 @@ export function RoutesSection(props: { readonly environmentId: EnvironmentId }) 
       environmentId: props.environmentId,
       routeId: connectionRouteId(route.target),
     });
-
-  const arrow = (name: string, enabled: boolean, onPress: () => void) => (
-    <Pressable onPress={enabled ? onPress : () => undefined} layout={{ padding: 6 }}>
-      <Icon name={name} size={15} color={enabled ? theme.muted : theme.tertiary} />
-    </Pressable>
-  );
 
   return (
     <GroupedSection
@@ -169,8 +188,16 @@ export function RoutesSection(props: { readonly environmentId: EnvironmentId }) 
                     </Text>
                   </Pressable>
                 ) : null}
-                {arrow("chevron.up", index > 0, () => move(index, index - 1))}
-                {arrow("chevron.down", index < routes.length - 1, () => move(index, index + 1))}
+                <ReorderArrow
+                  name="chevron.up"
+                  enabled={index > 0}
+                  onPress={() => move(index, index - 1)}
+                />
+                <ReorderArrow
+                  name="chevron.down"
+                  enabled={index < routes.length - 1}
+                  onPress={() => move(index, index + 1)}
+                />
                 {canRemoveRoute(routes, route) ? (
                   <Pressable
                     onPress={() => {
@@ -381,14 +408,18 @@ const PROVIDER_UPDATE_LABELS = {
   unchanged: msg("Update unchanged"),
 } as const;
 
-/** Each enabled provider's version, with refresh and in-place updates. */
+/** Each enabled provider's version, with refresh, reordering and in-place updates. */
 export function ProvidersSection(props: { readonly environmentId: EnvironmentId }) {
   const m = useMessages();
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const canRead = useEnvironmentScope(props.environmentId, AuthOrchestrationReadScope);
   const canManage = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
+  const canWriteSettings = useEnvironmentScope(props.environmentId, AuthSettingsWriteScope);
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
+  const [pendingProviderOrder, setPendingProviderOrder] = useState<PendingProviderOrder | null>(
+    null,
+  );
   const [updatingProviders, setUpdatingProviders] = useState<
     ReadonlySet<ServerProvider["instanceId"]>
   >(() => new Set());
@@ -399,6 +430,36 @@ export function ProvidersSection(props: { readonly environmentId: EnvironmentId 
     (provider) =>
       provider.updateState?.status === "running" || provider.updateState?.status === "queued",
   );
+  // A move shows at once and holds until the server has saved it; the server re-sorts after.
+  const heldOrder = heldProviderOrder(pendingProviderOrder, config.settings.providerOrder);
+  // Dropped during render so a stale order never outlives the save it was for.
+  if (pendingProviderOrder !== null && heldOrder === null) setPendingProviderOrder(null);
+  const providerOrder = heldOrder ?? config.settings.providerOrder;
+  const orderedProviders = sortByProviderOrder(
+    config.providers,
+    providerOrder,
+    (provider) => provider.instanceId,
+  );
+  const canReorderProviders =
+    canWriteSettings && config.environment.capabilities.providerOrder === true;
+  const saveProviderOrder = (next: ReadonlyArray<string>) => {
+    const pending = { order: next, saved: false };
+    setPendingProviderOrder(pending);
+    setError(null);
+    void runAtomCommand(appAtomRegistry, serverEnvironment.updateSettings, {
+      environmentId: props.environmentId,
+      input: { patch: { providerOrder: next } },
+    }).then((result) => {
+      const succeeded = result._tag !== "Failure";
+      setPendingProviderOrder((current) => settleProviderOrder(current, pending, succeeded));
+      if (!succeeded) setError(failureText(result, mNow));
+    });
+  };
+  const moveProvider = (listed: ReadonlyArray<ServerProvider>, from: number, to: number) => {
+    const listedIds = listed.map((provider) => provider.instanceId);
+    const shownIds = orderedProviders.map((provider) => provider.instanceId);
+    saveProviderOrder(moveProviderOrder(shownIds, listedIds, from, to));
+  };
   const runRefresh = async () => {
     if (refreshingRef.current || providerBusy || updatingProvidersRef.current.size > 0) return;
     refreshingRef.current = true;
@@ -443,9 +504,16 @@ export function ProvidersSection(props: { readonly environmentId: EnvironmentId 
         disabled={!canRead || refreshing || providerBusy || updatingProviders.size > 0}
         onPress={() => void runRefresh()}
       />
-      {config.providers
+      {canReorderProviders && providerOrder.length > 0 ? (
+        <ActionRow
+          icon="arrow.uturn.backward"
+          title={m(msg("Reset provider order"))}
+          onPress={() => saveProviderOrder([])}
+        />
+      ) : null}
+      {orderedProviders
         .filter((provider) => provider.enabled)
-        .map((provider) => {
+        .map((provider, index, enabledProviders) => {
           const name = provider.displayName ?? provider.driver;
           const installed = provider.installed
             ? (provider.version ?? m(msg("Version unknown")))
@@ -457,6 +525,22 @@ export function ProvidersSection(props: { readonly environmentId: EnvironmentId 
             <View key={provider.instanceId}>
               <TextBlock
                 title={name}
+                accessory={
+                  canReorderProviders && enabledProviders.length > 1 ? (
+                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+                      <ReorderArrow
+                        name="chevron.up"
+                        enabled={index > 0}
+                        onPress={() => moveProvider(enabledProviders, index, index - 1)}
+                      />
+                      <ReorderArrow
+                        name="chevron.down"
+                        enabled={index < enabledProviders.length - 1}
+                        onPress={() => moveProvider(enabledProviders, index, index + 1)}
+                      />
+                    </View>
+                  ) : undefined
+                }
                 lines={[
                   latest == null
                     ? installed

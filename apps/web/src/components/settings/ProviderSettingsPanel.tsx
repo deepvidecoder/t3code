@@ -1,3 +1,20 @@
+import {
+  DndContext,
+  type DragEndEvent,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import { restrictToParentElement, restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -13,6 +30,12 @@ import {
   safeErrorLogAttributes,
   thrownErrorMessage,
 } from "@t3tools/client-runtime/errors";
+import {
+  heldProviderOrder,
+  moveProviderOrder,
+  type PendingProviderOrder,
+  settleProviderOrder,
+} from "@t3tools/client-runtime/provider-order";
 import {
   isAtomCommandInterrupted,
   settlePromise,
@@ -37,10 +60,11 @@ import {
   getBackgroundActivityPresetSettings,
   resolveServerBackgroundActivitySettings,
 } from "@t3tools/shared/backgroundActivitySettings";
+import { sortByProviderOrder } from "@t3tools/shared/serverSettings";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Result from "effect/Result";
-import { PlusIcon } from "lucide-react";
+import { GripVerticalIcon, PlusIcon } from "lucide-react";
 import { useContext, useRef, useState, type ReactNode } from "react";
 import { getMessages, msg, plural, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../../i18n/messages";
@@ -429,7 +453,9 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
                       className="size-3.5 shrink-0"
                       aria-hidden
                     />
-                    <span className="max-w-40 truncate">{environment.label}</span>
+                    <span dir="auto" className="max-w-40 truncate">
+                      {environment.label}
+                    </span>
                     {environment.connection.phase !== "connected" ? (
                       <ConnectionStatusDot
                         dotClassName={connectionPhaseDotClassName(environment.connection.phase)}
@@ -600,6 +626,18 @@ export function EnvironmentProviderSettings({
     serverEnvironment.configValueAtom(environmentId),
     (config) => config?.environment.capabilities.projectProviderInstanceOverrides === true,
   );
+  const supportsProviderOrder = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities.providerOrder === true,
+  );
+  const canReorderProviders = !readOnly && canWriteSettings && supportsProviderOrder;
+  const [pendingProviderOrder, setPendingProviderOrder] = useState<PendingProviderOrder | null>(
+    null,
+  );
+  const reorderSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
   const refreshServerProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
@@ -768,7 +806,7 @@ export function EnvironmentProviderSettings({
     instancesByDriver.set(driver, list);
   }
 
-  const rows: InstanceRow[] = [];
+  const baseRows: InstanceRow[] = [];
   const visibleDriverKinds = new Set<ProviderDriverKind>(
     visibleProviderSettings.map((providerSettings) => providerSettings.provider),
   );
@@ -791,7 +829,7 @@ export function EnvironmentProviderSettings({
         resolveProviderInstanceEnabled(explicitInstance ?? { driver }) ||
         defaultInstanceId === targetInstanceId)
     ) {
-      rows.push({
+      baseRows.push({
         instanceId: defaultInstanceId,
         explicitInstance,
         driver,
@@ -801,7 +839,7 @@ export function EnvironmentProviderSettings({
     }
     for (const [id, instance] of instancesByDriver.get(providerSettings.provider) ?? []) {
       if (id === defaultInstanceId) continue;
-      rows.push({
+      baseRows.push({
         instanceId: id,
         explicitInstance: instance,
         driver: instance.driver,
@@ -812,7 +850,7 @@ export function EnvironmentProviderSettings({
   for (const [driver, list] of instancesByDriver) {
     if (visibleDriverKinds.has(driver)) continue;
     for (const [id, instance] of list) {
-      rows.push({
+      baseRows.push({
         instanceId: id,
         explicitInstance: instance,
         driver: instance.driver,
@@ -821,6 +859,24 @@ export function EnvironmentProviderSettings({
     }
   }
 
+  const heldOrder = heldProviderOrder(pendingProviderOrder, settings.providerOrder);
+  // Dropped during render so a stale order never outlives the save it was for.
+  if (pendingProviderOrder !== null && heldOrder === null) setPendingProviderOrder(null);
+  const providerOrder = heldOrder ?? settings.providerOrder;
+  const rows = sortByProviderOrder(baseRows, providerOrder, (row) => row.instanceId);
+  const rowIds = rows.map((row) => row.instanceId);
+  // Every known provider in shown order, so a save keeps the place of providers not listed here.
+  const knownOrder = sortByProviderOrder(
+    [
+      ...new Set([
+        ...serverProviders.map((provider) => provider.instanceId),
+        ...baseRows.map((row) => row.instanceId),
+      ]),
+    ],
+    providerOrder,
+    (id) => id,
+  );
+
   const targetInstanceMissing =
     targetInstanceId !== undefined &&
     selectedInstanceId === targetInstanceId &&
@@ -828,6 +884,30 @@ export function EnvironmentProviderSettings({
   const selectedRow =
     rows.find((row) => row.instanceId === selectedInstanceId) ??
     (targetInstanceMissing ? null : (rows[0] ?? null));
+
+  const saveProviderOrder = (next: ReadonlyArray<string>) => {
+    // With nothing selected the editor shows the first row; pin it so a reorder does not swap it.
+    if (selectedRow) setSelectedInstanceId(selectedRow.instanceId);
+    const pending = { order: next, saved: false };
+    setPendingProviderOrder(pending);
+    const settle = (succeeded: boolean) =>
+      setPendingProviderOrder((current) => settleProviderOrder(current, pending, succeeded));
+    updateSettings(
+      { providerOrder: next },
+      { onSaved: () => settle(true), onFailed: () => settle(false) },
+    );
+  };
+  const handleProviderDragEnd = (event: DragEndEvent) => {
+    if (event.over === null || event.active.id === event.over.id) return;
+    saveProviderOrder(
+      moveProviderOrder(
+        knownOrder,
+        rowIds,
+        rowIds.indexOf(event.active.id as ProviderInstanceId),
+        rowIds.indexOf(event.over.id as ProviderInstanceId),
+      ),
+    );
+  };
 
   const persistInstance = async (
     instanceId: ProviderInstanceId,
@@ -999,7 +1079,11 @@ export function EnvironmentProviderSettings({
   const favorites = settings.favorites.length > 0 ? settings.favorites : NO_FAVORITES;
 
   const representativeProjectId = projectIds[0];
-  const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
+  const renderProviderInstance = (
+    row: InstanceRow,
+    mode: "list" | "editor",
+    leadingControl?: ReactNode,
+  ) => {
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
     return (
@@ -1014,6 +1098,7 @@ export function EnvironmentProviderSettings({
         isDirty={row.isDirty === true}
         mode={mode}
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
+        leadingControl={leadingControl}
         readOnly={readOnly}
         canWriteSettings={canWriteSettings}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
@@ -1071,6 +1156,13 @@ export function EnvironmentProviderSettings({
         headerAction={
           // The ghost button's padding would inset its label, so pull the text to the card edge.
           <div className="-me-2 flex min-w-0 items-center gap-2">
+            {canReorderProviders && providerOrder.length > 0 ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset provider order to default`}
+                tooltip={gt`Reset provider order`}
+                onClick={() => saveProviderOrder([])}
+              />
+            ) : null}
             <ProviderUpdatesAction />
             <SharedTooltipTrigger
               render={
@@ -1128,7 +1220,36 @@ export function EnvironmentProviderSettings({
               className="@min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
             >
               <div className="divide-y divide-border/50">
-                {rows.map((row) => renderProviderInstance(row, "list"))}
+                {canReorderProviders && rows.length > 1 ? (
+                  <DndContext
+                    sensors={reorderSensors}
+                    collisionDetection={closestCenter}
+                    modifiers={[restrictToVerticalAxis, restrictToParentElement]}
+                    onDragEnd={handleProviderDragEnd}
+                  >
+                    <SortableContext items={rowIds} strategy={verticalListSortingStrategy}>
+                      <div
+                        role="list"
+                        aria-label={gt`Providers, preferred first`}
+                        className="divide-y divide-border/50"
+                      >
+                        {rows.map((row, index) => (
+                          <SortableProviderListItem
+                            key={row.instanceId}
+                            id={row.instanceId}
+                            label={providerInstanceName(
+                              row.explicitInstance ?? { driver: row.driver },
+                            )}
+                            position={index + 1}
+                            renderRow={(handle) => renderProviderInstance(row, "list", handle)}
+                          />
+                        ))}
+                      </div>
+                    </SortableContext>
+                  </DndContext>
+                ) : (
+                  rows.map((row) => renderProviderInstance(row, "list"))
+                )}
                 {canAddProvider ? (
                   <button
                     type="button"
@@ -1317,6 +1438,51 @@ interface ProviderInstanceRowActions {
 
 const NO_MODELS: ReadonlyArray<string> = [];
 
+function SortableProviderListItem({
+  id,
+  label,
+  position,
+  renderRow,
+}: {
+  readonly id: ProviderInstanceId;
+  readonly label: string;
+  readonly position: number;
+  readonly renderRow: (handle: ReactNode) => ReactNode;
+}) {
+  const gt = useGT();
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id });
+
+  return (
+    <div
+      role="listitem"
+      ref={setNodeRef}
+      style={{ transform: CSS.Translate.toString(transform), transition }}
+      className={cn(isDragging && "relative z-20 bg-background shadow-md")}
+    >
+      {renderRow(
+        <button
+          type="button"
+          ref={setActivatorNodeRef}
+          {...attributes}
+          {...listeners}
+          aria-label={gt`Reorder ${{ provider: label }}, position ${{ position }}`}
+          className="flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground/70 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing"
+        >
+          <GripVerticalIcon className="size-3.5" />
+        </button>,
+      )}
+    </div>
+  );
+}
+
 /** Stable props let this boundary return cached cards even when settings rebuild parent row elements. */
 function ProviderInstanceRow({
   environmentId,
@@ -1328,6 +1494,7 @@ function ProviderInstanceRow({
   isDirty,
   mode,
   selected,
+  leadingControl,
   readOnly,
   canWriteSettings,
   liveProvider,
@@ -1348,6 +1515,7 @@ function ProviderInstanceRow({
   readonly isDirty: boolean;
   readonly mode: "list" | "editor";
   readonly selected: boolean;
+  readonly leadingControl?: ReactNode;
   readonly readOnly: boolean;
   readonly canWriteSettings: boolean;
   readonly liveProvider: ServerProvider | undefined;
@@ -1416,6 +1584,7 @@ function ProviderInstanceRow({
       liveProvider={liveProvider}
       mode={mode}
       selected={selected}
+      leadingControl={leadingControl}
       onSelect={mode === "list" ? () => actions.selectInstance(instanceId) : undefined}
       readOnly={readOnly}
       runtime={

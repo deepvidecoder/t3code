@@ -1,4 +1,10 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import {
+  heldProviderOrder,
+  moveProviderOrder,
+  type PendingProviderOrder,
+  settleProviderOrder,
+} from "@t3tools/client-runtime/provider-order";
 import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
@@ -7,12 +13,14 @@ import { useNavigation, type StaticScreenProps } from "@react-navigation/native"
 import {
   AuthProvidersManageScope,
   AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
   type EnvironmentId,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { sessionPermissionsUnavailableMessage } from "@t3tools/shared/authScopeOptions";
+import { sortByProviderOrder } from "@t3tools/shared/serverSettings";
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import { AsyncResult } from "effect/reactivity";
@@ -22,6 +30,7 @@ import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { IconButton } from "../../components/ui/IconButton";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -76,8 +85,12 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const updateServer = useAtomCommand(serverEnvironment.updateServer);
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders);
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings);
   const [connectionExpanded, setConnectionExpanded] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
+  const [pendingProviderOrder, setPendingProviderOrder] = useState<PendingProviderOrder | null>(
+    null,
+  );
   const pendingRef = useRef(false);
   const [updatingProviders, setUpdatingProviders] = useState<
     ReadonlySet<ServerProvider["instanceId"]>
@@ -100,6 +113,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
         provider.updateState?.status === "running" || provider.updateState?.status === "queued",
     ) ?? false;
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   // Provider updates run concurrently on the server; only environment-wide actions wait for them.
   const providerUpdateBlocked = !connected || pending !== null || running;
@@ -112,6 +126,18 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const supportUrl = managedPolicy?.supportUrl;
   // The server refuses checks and installs; say so instead of offering them.
   const updatesDenial = managedUpdatesDenial(managedPolicy, messages);
+  // A move shows at once and holds until the server has saved it; the server re-sorts after.
+  const savedProviderOrder = config?.settings.providerOrder ?? [];
+  const heldOrder = heldProviderOrder(pendingProviderOrder, savedProviderOrder);
+  // Dropped during render so a stale order never outlives the save it was for.
+  if (pendingProviderOrder !== null && heldOrder === null) setPendingProviderOrder(null);
+  const providerOrder = heldOrder ?? savedProviderOrder;
+  const orderedProviders = sortByProviderOrder(
+    config?.providers ?? [],
+    providerOrder,
+    (provider) => provider.instanceId,
+  );
+  const canReorderProviders = connected && canWriteSettings && capabilities?.providerOrder === true;
 
   async function run(label: string, action: () => Promise<void>) {
     if (pendingRef.current) return;
@@ -173,6 +199,29 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
         },
       ],
     );
+  }
+
+  function saveProviderOrder(next: ReadonlyArray<string>) {
+    const pending = { order: next, saved: false };
+    setPendingProviderOrder(pending);
+    setError(null);
+    void settlePromise(async () => {
+      const result = await updateSettings({
+        environmentId,
+        input: { patch: { providerOrder: next } },
+      });
+      if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
+    }).then((result) => {
+      const succeeded = !AsyncResult.isFailure(result);
+      setPendingProviderOrder((current) => settleProviderOrder(current, pending, succeeded));
+      reportFailure(result);
+    });
+  }
+
+  function moveProvider(listed: ReadonlyArray<ServerProvider>, from: number, to: number) {
+    const listedIds = listed.map((provider) => provider.instanceId);
+    const shownIds = orderedProviders.map((provider) => provider.instanceId);
+    saveProviderOrder(moveProviderOrder(shownIds, listedIds, from, to));
   }
 
   function requestProviderUpdate(provider: ServerProvider) {
@@ -381,9 +430,16 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       });
                     }}
                   />
-                  {config.providers
+                  {canReorderProviders && providerOrder.length > 0 ? (
+                    <SettingsActionRow
+                      icon="arrow.uturn.backward"
+                      label={gt`Reset provider order`}
+                      onPress={() => saveProviderOrder([])}
+                    />
+                  ) : null}
+                  {orderedProviders
                     .filter((provider) => provider.enabled)
-                    .map((provider) => (
+                    .map((provider, index, enabledProviders) => (
                       <View key={provider.instanceId}>
                         <View className="gap-1 p-4">
                           <View className="flex-row items-center gap-2">
@@ -395,6 +451,22 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                             <Text className="min-w-0 flex-1 text-base font-t3-medium text-foreground">
                               {provider.displayName ?? provider.driver}
                             </Text>
+                            {canReorderProviders && enabledProviders.length > 1 ? (
+                              <View className="flex-row items-center gap-1">
+                                <IconButton
+                                  icon="arrow.up"
+                                  accessibilityLabel={gt`Move ${{ provider: provider.displayName ?? provider.driver }} up`}
+                                  disabled={index === 0}
+                                  onPress={() => moveProvider(enabledProviders, index, index - 1)}
+                                />
+                                <IconButton
+                                  icon="arrow.down"
+                                  accessibilityLabel={gt`Move ${{ provider: provider.displayName ?? provider.driver }} down`}
+                                  disabled={index === enabledProviders.length - 1}
+                                  onPress={() => moveProvider(enabledProviders, index, index + 1)}
+                                />
+                              </View>
+                            ) : null}
                           </View>
                           <Text className="text-sm text-foreground-muted">
                             {provider.versionAdvisory?.latestVersion
